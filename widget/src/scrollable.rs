@@ -144,6 +144,31 @@ where
         self
     }
 
+    /// Place the vertical scrollbar on the left side.
+    pub fn scrollbar_left(mut self) -> Self {
+        match &mut self.direction {
+            Direction::Vertical(bar) | Direction::Both { vertical: bar, .. } => {
+                bar.placement = Placement::Start;
+            }
+            Direction::Horizontal(_) => {}
+        }
+        self
+    }
+
+    /// Place the horizontal scrollbar on the top side.
+    pub fn scrollbar_top(mut self) -> Self {
+        match &mut self.direction {
+            Direction::Horizontal(bar)
+            | Direction::Both {
+                horizontal: bar, ..
+            } => {
+                bar.placement = Placement::Start;
+            }
+            Direction::Vertical(_) => {}
+        }
+        self
+    }
+
     /// Anchors the vertical [`Scrollable`] direction to the top.
     pub fn anchor_top(self) -> Self {
         self.anchor_y(Anchor::Start)
@@ -198,7 +223,14 @@ where
             Direction::Horizontal(scrollbar) | Direction::Vertical(scrollbar) => {
                 scrollbar.spacing = Some(new_spacing.into().0);
             }
-            Direction::Both { .. } => {}
+            Direction::Both {
+                vertical,
+                horizontal,
+            } => {
+                let s = new_spacing.into().0;
+                vertical.spacing = Some(s);
+                horizontal.spacing = Some(s);
+            }
         }
 
         self
@@ -296,6 +328,7 @@ pub struct Scrollbar {
     width: f32,
     margin: f32,
     scroller_width: f32,
+    placement: Placement,
     alignment: Anchor,
     spacing: Option<f32>,
 }
@@ -306,6 +339,7 @@ impl Default for Scrollbar {
             width: 10.0,
             margin: 0.0,
             scroller_width: 10.0,
+            placement: Placement::End,
             alignment: Anchor::Start,
             spacing: None,
         }
@@ -342,6 +376,12 @@ impl Scrollbar {
         self
     }
 
+    /// Sets the [`Placement`] of the [`Scrollbar`].
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
     /// Sets the [`Anchor`] of the [`Scrollbar`] .
     pub fn anchor(mut self, alignment: Anchor) -> Self {
         self.alignment = alignment;
@@ -359,6 +399,16 @@ impl Scrollbar {
     }
 }
 
+/// The placement of the [`Scrollbar`], i.e. side of the [`Scrollable`] where the [`Scrollbar`] is placed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Vertical scrollbar on the right / horizontal scrollbar on the bottom (default).
+    #[default]
+    End,
+    /// Vertical scrollbar on the left / horizontal scrollbar on the top.
+    Start,
+}
+
 /// The anchor of the scroller of the [`Scrollable`] relative to its [`Viewport`]
 /// on a given axis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -368,6 +418,69 @@ pub enum Anchor {
     Start,
     /// Content is aligned to the end of the [`Viewport`].
     End,
+}
+
+/// Returns (left, right, top, bottom) padding currently reserved by embedded scrollbars.
+fn embedded_padding(direction: Direction, state: &State) -> (f32, f32, f32, f32) {
+    let mut l = 0.0f32;
+    let mut r = 0.0f32;
+    let mut t = 0.0f32;
+    let mut b = 0.0f32;
+
+    let apply_v = |v: &Scrollbar, l: &mut f32, r: &mut f32| {
+        if let Some(spacing) = v.spacing {
+            let pad = v.width + v.margin * 2.0 + spacing;
+            match v.placement {
+                Placement::End => *r = pad,
+                Placement::Start => *l = pad,
+            }
+        }
+    };
+    let apply_h = |h: &Scrollbar, t: &mut f32, b: &mut f32| {
+        if let Some(spacing) = h.spacing {
+            let pad = h.width + h.margin * 2.0 + spacing;
+            match h.placement {
+                Placement::End => *b = pad,
+                Placement::Start => *t = pad,
+            }
+        }
+    };
+
+    match direction {
+        Direction::Vertical(v) => {
+            if state.is_v_scrollbar_visible {
+                apply_v(&v, &mut l, &mut r);
+            }
+        }
+        Direction::Horizontal(h) => {
+            if state.is_h_scrollbar_visible {
+                apply_h(&h, &mut t, &mut b);
+            }
+        }
+        Direction::Both {
+            vertical,
+            horizontal,
+        } => {
+            if state.is_v_scrollbar_visible {
+                apply_v(&vertical, &mut l, &mut r);
+            }
+            if state.is_h_scrollbar_visible {
+                apply_h(&horizontal, &mut t, &mut b);
+            }
+        }
+    }
+    (l, r, t, b)
+}
+
+/// Inner viewport = outer bounds minus embedded (spacing-enabled) padding.
+fn viewport_bounds(bounds: Rectangle, direction: Direction, state: &State) -> Rectangle {
+    let (l, r, t, b) = embedded_padding(direction, state);
+    Rectangle {
+        x: bounds.x + l,
+        y: bounds.y + t,
+        width: (bounds.width - l - r).max(0.0),
+        height: (bounds.height - t - b).max(0.0),
+    }
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -411,104 +524,197 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let mut layout = |right_padding, bottom_padding| {
-            layout::padded(
-                limits,
-                self.width,
-                self.height,
-                Padding {
+        let mut layout =
+            |left_padding: f32, right_padding: f32, top_padding: f32, bottom_padding: f32| {
+                let padding = Padding {
+                    left: left_padding,
                     right: right_padding,
+                    top: top_padding,
                     bottom: bottom_padding,
-                    ..Padding::ZERO
-                },
-                |limits| {
-                    let is_horizontal = self.direction.horizontal().is_some();
-                    let is_vertical = self.direction.vertical().is_some();
+                };
 
-                    let child_limits = layout::Limits::with_compression(
-                        limits.min(),
-                        Size::new(
-                            if is_horizontal {
-                                f32::INFINITY
-                            } else {
-                                limits.max().width
-                            },
-                            if is_vertical {
-                                f32::INFINITY
-                            } else {
-                                limits.max().height
-                            },
-                        ),
-                        Size::new(is_horizontal, is_vertical),
-                    );
+                let outer_limits = limits.width(self.width).height(self.height);
+                let inner_limits = outer_limits.shrink(padding);
 
-                    self.content.as_widget_mut().layout(
-                        &mut tree.children[0],
-                        renderer,
-                        &child_limits,
-                    )
-                },
-            )
-        };
+                let is_horizontal = self.direction.horizontal().is_some();
+                let is_vertical = self.direction.vertical().is_some();
+
+                let child_limits = layout::Limits::with_compression(
+                    inner_limits.min(),
+                    Size::new(
+                        if is_horizontal {
+                            f32::INFINITY
+                        } else {
+                            inner_limits.max().width
+                        },
+                        if is_vertical {
+                            f32::INFINITY
+                        } else {
+                            inner_limits.max().height
+                        },
+                    ),
+                    Size::new(is_horizontal, is_vertical),
+                );
+
+                let content = self.content.as_widget_mut().layout(
+                    &mut tree.children[0],
+                    renderer,
+                    &child_limits,
+                );
+
+                let content_size = content.size();
+                let viewport_size = Size::new(
+                    content_size
+                        .width
+                        .clamp(inner_limits.min().width, inner_limits.max().width),
+                    content_size
+                        .height
+                        .clamp(inner_limits.min().height, inner_limits.max().height),
+                );
+
+                let content_plus_padding = Size::new(
+                    viewport_size.width + left_padding + right_padding,
+                    viewport_size.height + top_padding + bottom_padding,
+                );
+
+                let outer_size = limits.resolve(self.width, self.height, content_plus_padding);
+
+                // translate the child by (left_padding, top_padding).
+                layout::Node::with_children(
+                    outer_size,
+                    vec![content.move_to(Point::new(left_padding, top_padding))],
+                )
+            };
 
         match self.direction {
             Direction::Vertical(Scrollbar {
                 width,
                 margin,
                 spacing: Some(spacing),
-                ..
-            })
-            | Direction::Horizontal(Scrollbar {
-                width,
-                margin,
-                spacing: Some(spacing),
+                placement,
                 ..
             }) => {
-                let is_vertical = matches!(self.direction, Direction::Vertical(_));
-
                 let padding = width + margin * 2.0 + spacing;
                 let state = tree.state.downcast_mut::<State>();
 
-                let status_quo = layout(
-                    if is_vertical && state.is_scrollbar_visible {
-                        padding
-                    } else {
-                        0.0
-                    },
-                    if !is_vertical && state.is_scrollbar_visible {
-                        padding
-                    } else {
-                        0.0
-                    },
-                );
-
-                let is_scrollbar_visible = if is_vertical {
-                    status_quo.children()[0].size().height > status_quo.size().height
-                } else {
-                    status_quo.children()[0].size().width > status_quo.size().width
+                let compute = |visible: bool| -> (f32, f32, f32, f32) {
+                    if !visible {
+                        return (0.0, 0.0, 0.0, 0.0);
+                    }
+                    match placement {
+                        Placement::End => (0.0, padding, 0.0, 0.0),
+                        Placement::Start => (padding, 0.0, 0.0, 0.0),
+                    }
                 };
 
-                if state.is_scrollbar_visible == is_scrollbar_visible {
+                let (l, r, t, b) = compute(state.is_v_scrollbar_visible);
+                let status_quo = layout(l, r, t, b);
+
+                let now_visible = status_quo.children()[0].size().height > status_quo.size().height;
+
+                if state.is_v_scrollbar_visible == now_visible {
                     status_quo
                 } else {
-                    log::trace!("Scrollbar status quo has changed");
-                    state.is_scrollbar_visible = is_scrollbar_visible;
-
-                    layout(
-                        if is_vertical && state.is_scrollbar_visible {
-                            padding
-                        } else {
-                            0.0
-                        },
-                        if !is_vertical && state.is_scrollbar_visible {
-                            padding
-                        } else {
-                            0.0
-                        },
-                    )
+                    state.is_v_scrollbar_visible = now_visible;
+                    let (l, r, t, b) = compute(now_visible);
+                    layout(l, r, t, b)
                 }
             }
-            _ => layout(0.0, 0.0),
+
+            Direction::Horizontal(Scrollbar {
+                width,
+                margin,
+                spacing: Some(spacing),
+                placement,
+                ..
+            }) => {
+                let padding = width + margin * 2.0 + spacing;
+                let state = tree.state.downcast_mut::<State>();
+
+                let compute = |visible: bool| -> (f32, f32, f32, f32) {
+                    if !visible {
+                        return (0.0, 0.0, 0.0, 0.0);
+                    }
+                    match placement {
+                        Placement::End => (0.0, 0.0, 0.0, padding),
+                        Placement::Start => (0.0, 0.0, padding, 0.0),
+                    }
+                };
+
+                let (l, r, t, b) = compute(state.is_h_scrollbar_visible);
+                let status_quo = layout(l, r, t, b);
+
+                let now_visible = status_quo.children()[0].size().width > status_quo.size().width;
+
+                if state.is_h_scrollbar_visible == now_visible {
+                    status_quo
+                } else {
+                    state.is_h_scrollbar_visible = now_visible;
+                    let (l, r, t, b) = compute(now_visible);
+                    layout(l, r, t, b)
+                }
+            }
+            Direction::Both {
+                vertical,
+                horizontal,
+            } => {
+                let v_pad = match vertical.spacing {
+                    Some(s) => vertical.width + vertical.margin * 2.0 + s,
+                    None => 0.0,
+                };
+                let h_pad = match horizontal.spacing {
+                    Some(s) => horizontal.width + horizontal.margin * 2.0 + s,
+                    None => 0.0,
+                };
+
+                // If neither axis is embedded -> zero padding.
+                if v_pad == 0.0 && h_pad == 0.0 {
+                    return layout(0.0, 0.0, 0.0, 0.0);
+                }
+
+                let state = tree.state.downcast_mut::<State>();
+
+                let compute = |v_visible: bool, h_visible: bool| -> (f32, f32, f32, f32) {
+                    let (mut l, mut r, mut t, mut b) = (0.0, 0.0, 0.0, 0.0);
+
+                    if v_visible && v_pad > 0.0 {
+                        match vertical.placement {
+                            Placement::End => r = v_pad,
+                            Placement::Start => l = v_pad,
+                        }
+                    }
+                    if h_visible && h_pad > 0.0 {
+                        match horizontal.placement {
+                            Placement::End => b = h_pad,
+                            Placement::Start => t = h_pad,
+                        }
+                    }
+                    (l, r, t, b)
+                };
+
+                let (l, r, t, b) =
+                    compute(state.is_v_scrollbar_visible, state.is_h_scrollbar_visible);
+                let status_quo = layout(l, r, t, b);
+
+                let child_size = status_quo.children()[0].size();
+                let view_size = status_quo.size();
+
+                let viewport_w = (view_size.width - l - r).max(0.0);
+                let viewport_h = (view_size.height - t - b).max(0.0);
+
+                let v_now = child_size.height > viewport_h;
+                let h_now = child_size.width > viewport_w;
+
+                if state.is_v_scrollbar_visible == v_now && state.is_h_scrollbar_visible == h_now {
+                    status_quo
+                } else {
+                    state.is_v_scrollbar_visible = v_now;
+                    state.is_h_scrollbar_visible = h_now;
+                    let (l, r, t, b) = compute(v_now, h_now);
+                    layout(l, r, t, b)
+                }
+            }
+            _ => layout(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -521,12 +727,13 @@ where
     ) {
         let state = tree.state.downcast_mut::<State>();
 
-        let bounds = layout.bounds();
+        let outer = layout.bounds();
+        let inner = viewport_bounds(outer, self.direction, state);
         let content_layout = layout.children().next().unwrap();
         let content_bounds = content_layout.bounds();
-        let translation = state.translation(self.direction, bounds, content_bounds);
+        let translation = state.translation(self.direction, inner, content_bounds);
 
-        operation.scrollable(self.id.as_ref(), bounds, content_bounds, translation, state);
+        operation.scrollable(self.id.as_ref(), inner, content_bounds, translation, state);
 
         operation.traverse(&mut |operation| {
             self.content.as_widget_mut().operate(
@@ -552,13 +759,14 @@ where
         const AUTOSCROLL_SMOOTHNESS: f32 = 1.5;
 
         let state = tree.state.downcast_mut::<State>();
-        let bounds = layout.bounds();
-        let cursor_over_scrollable = cursor.position_over(bounds);
+        let outer = layout.bounds();
+        let inner = viewport_bounds(outer, self.direction, state);
+        let cursor_over_scrollable = cursor.position_over(outer);
 
         let content = layout.children().next().unwrap();
         let content_bounds = content.bounds();
 
-        let scrollbars = Scrollbars::new(state, self.direction, bounds, content_bounds);
+        let scrollbars = Scrollbars::new(state, self.direction, outer, inner, content_bounds);
 
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) = scrollbars.is_mouse_over(cursor);
 
@@ -594,17 +802,12 @@ where
 
                             state.scroll_y_to(
                                 scrollbar.scroll_percentage_y(scroller_grabbed_at, cursor_position),
-                                bounds,
+                                inner,
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let _ =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
 
                             shell.capture_event();
                         }
@@ -624,19 +827,14 @@ where
                         {
                             state.scroll_y_to(
                                 scrollbar.scroll_percentage_y(scroller_grabbed_at, cursor_position),
-                                bounds,
+                                inner,
                                 content_bounds,
                             );
 
                             state.interaction = Interaction::YScrollerGrabbed(scroller_grabbed_at);
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let _ =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
                         }
 
                         shell.capture_event();
@@ -656,17 +854,12 @@ where
                         if let Some(scrollbar) = scrollbars.x {
                             state.scroll_x_to(
                                 scrollbar.scroll_percentage_x(scroller_grabbed_at, cursor_position),
-                                bounds,
+                                inner,
                                 content_bounds,
                             );
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let _ =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
                         }
 
                         shell.capture_event();
@@ -686,19 +879,14 @@ where
                         {
                             state.scroll_x_to(
                                 scrollbar.scroll_percentage_x(scroller_grabbed_at, cursor_position),
-                                bounds,
+                                inner,
                                 content_bounds,
                             );
 
                             state.interaction = Interaction::XScrollerGrabbed(scroller_grabbed_at);
 
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let _ =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
 
                             shell.capture_event();
                         }
@@ -726,7 +914,7 @@ where
             if state.last_scrolled.is_none()
                 || !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
             {
-                let translation = state.translation(self.direction, bounds, content_bounds);
+                let translation = state.translation(self.direction, inner, content_bounds);
 
                 let cursor = match cursor_over_scrollable {
                     Some(cursor_position)
@@ -747,9 +935,10 @@ where
                     renderer,
                     shell,
                     &Rectangle {
-                        y: bounds.y + translation.y,
-                        x: bounds.x + translation.x,
-                        ..bounds
+                        y: inner.y + translation.y,
+                        x: inner.x + translation.x,
+                        width: inner.width,
+                        height: inner.height,
                     },
                 );
 
@@ -804,10 +993,10 @@ where
                         mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y),
                     };
 
-                    state.scroll(self.direction.align(delta), bounds, content_bounds);
+                    state.scroll(self.direction.align(delta), inner, content_bounds);
 
                     let has_scrolled =
-                        notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+                        notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
 
                     let in_transaction = state.last_scrolled.is_some();
 
@@ -860,18 +1049,13 @@ where
                                 scroll_box_touched_at.y - cursor_position.y,
                             );
 
-                            state.scroll(self.direction.align(delta), bounds, content_bounds);
+                            state.scroll(self.direction.align(delta), inner, content_bounds);
 
                             state.interaction = Interaction::TouchScrolling(cursor_position);
 
                             // TODO: bubble up touch movements if not consumed.
-                            let _ = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let _ =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
                         }
                         _ => {}
                     }
@@ -948,17 +1132,12 @@ where
                                         * delta.y.abs().powf(AUTOSCROLL_SMOOTHNESS)
                                         * scroll_factor,
                                 )),
-                                bounds,
+                                inner,
                                 content_bounds,
                             );
 
-                            let has_scrolled = notify_scroll(
-                                state,
-                                &self.on_scroll,
-                                bounds,
-                                content_bounds,
-                                shell,
-                            );
+                            let has_scrolled =
+                                notify_scroll(state, &self.on_scroll, inner, content_bounds, shell);
 
                             if has_scrolled || time_delta.is_zero() {
                                 state.interaction = Interaction::AutoScrolling {
@@ -974,7 +1153,7 @@ where
                         }
                     }
 
-                    let _ = notify_viewport(state, &self.on_scroll, bounds, content_bounds, shell);
+                    let _ = notify_viewport(state, &self.on_scroll, inner, content_bounds, shell);
                 }
                 _ => {}
             }
@@ -1028,20 +1207,22 @@ where
     ) {
         let state = tree.state.downcast_ref::<State>();
 
-        let bounds = layout.bounds();
+        let outer = layout.bounds();
+        let inner = viewport_bounds(outer, self.direction, state);
         let content_layout = layout.children().next().unwrap();
         let content_bounds = content_layout.bounds();
 
-        let Some(visible_bounds) = bounds.intersection(viewport) else {
+        let Some(visible_outer) = outer.intersection(viewport) else {
             return;
         };
+        let visible_inner = inner.intersection(viewport);
 
-        let scrollbars = Scrollbars::new(state, self.direction, bounds, content_bounds);
+        let scrollbars = Scrollbars::new(state, self.direction, outer, inner, content_bounds);
 
-        let cursor_over_scrollable = cursor.position_over(bounds);
+        let cursor_over_scrollable = cursor.position_over(outer);
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) = scrollbars.is_mouse_over(cursor);
 
-        let translation = state.translation(self.direction, bounds, content_bounds);
+        let translation = state.translation(self.direction, inner, content_bounds);
 
         let cursor = match cursor_over_scrollable {
             Some(cursor_position) if !(mouse_over_x_scrollbar || mouse_over_y_scrollbar) => {
@@ -1058,33 +1239,35 @@ where
             }),
         );
 
-        container::draw_background(renderer, &style.container, layout.bounds());
+        container::draw_background(renderer, &style.container, outer);
 
         // Draw inner content
         if scrollbars.active() {
             let scale_factor = renderer.scale_factor().unwrap_or(1.0);
             let translation = (translation * scale_factor).round() / scale_factor;
 
-            renderer.with_layer(visible_bounds, |renderer| {
-                renderer.with_translation(
-                    Vector::new(-translation.x, -translation.y),
-                    |renderer| {
-                        self.content.as_widget().draw(
-                            &tree.children[0],
-                            renderer,
-                            theme,
-                            defaults,
-                            content_layout,
-                            cursor,
-                            &Rectangle {
-                                y: visible_bounds.y + translation.y,
-                                x: visible_bounds.x + translation.x,
-                                ..visible_bounds
-                            },
-                        );
-                    },
-                );
-            });
+            if let Some(visible_inner) = visible_inner {
+                renderer.with_layer(visible_inner, |renderer| {
+                    renderer.with_translation(
+                        Vector::new(-translation.x, -translation.y),
+                        |renderer| {
+                            self.content.as_widget().draw(
+                                &tree.children[0],
+                                renderer,
+                                theme,
+                                defaults,
+                                content_layout,
+                                cursor,
+                                &Rectangle {
+                                    x: visible_inner.x + translation.x,
+                                    y: visible_inner.y + translation.y,
+                                    ..visible_inner
+                                },
+                            );
+                        },
+                    );
+                });
+            }
 
             let draw_scrollbar =
                 |renderer: &mut Renderer, style: Rail, scrollbar: &internals::Scrollbar| {
@@ -1126,9 +1309,9 @@ where
 
             renderer.with_layer(
                 Rectangle {
-                    width: (visible_bounds.width + 2.0).min(viewport.width),
-                    height: (visible_bounds.height + 2.0).min(viewport.height),
-                    ..visible_bounds
+                    width: (visible_outer.width + 2.0).min(viewport.width),
+                    height: (visible_outer.height + 2.0).min(viewport.height),
+                    ..visible_outer
                 },
                 |renderer| {
                     if let Some(scrollbar) = scrollbars.y {
@@ -1168,9 +1351,9 @@ where
                 content_layout,
                 cursor,
                 &Rectangle {
-                    x: visible_bounds.x + translation.x,
-                    y: visible_bounds.y + translation.y,
-                    ..visible_bounds
+                    x: visible_outer.x + translation.x,
+                    y: visible_outer.y + translation.y,
+                    ..visible_outer
                 },
             );
         }
@@ -1185,13 +1368,14 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
-        let bounds = layout.bounds();
-        let cursor_over_scrollable = cursor.position_over(bounds);
+        let outer = layout.bounds();
+        let inner = viewport_bounds(outer, self.direction, state);
+        let cursor_over_scrollable = cursor.position_over(outer);
 
         let content_layout = layout.children().next().unwrap();
         let content_bounds = content_layout.bounds();
 
-        let scrollbars = Scrollbars::new(state, self.direction, bounds, content_bounds);
+        let scrollbars = Scrollbars::new(state, self.direction, outer, inner, content_bounds);
 
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) = scrollbars.is_mouse_over(cursor);
 
@@ -1199,7 +1383,7 @@ where
             return mouse::Interaction::None;
         }
 
-        let translation = state.translation(self.direction, bounds, content_bounds);
+        let translation = state.translation(self.direction, inner, content_bounds);
 
         let cursor = match cursor_over_scrollable {
             Some(cursor_position) if !(mouse_over_x_scrollbar || mouse_over_y_scrollbar) => {
@@ -1213,9 +1397,10 @@ where
             content_layout,
             cursor,
             &Rectangle {
-                y: bounds.y + translation.y,
-                x: bounds.x + translation.x,
-                ..bounds
+                x: inner.x + translation.x,
+                y: inner.y + translation.y,
+                width: inner.width,
+                height: inner.height,
             },
             renderer,
         )
@@ -1230,11 +1415,12 @@ where
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_ref::<State>();
-        let bounds = layout.bounds();
+        let outer = layout.bounds();
+        let inner = viewport_bounds(outer, self.direction, state);
         let content_layout = layout.children().next().unwrap();
         let content_bounds = content_layout.bounds();
-        let visible_bounds = bounds.intersection(viewport).unwrap_or(*viewport);
-        let offset = state.translation(self.direction, bounds, content_bounds);
+        let visible_bounds = inner.intersection(viewport).unwrap_or(*viewport);
+        let offset = state.translation(self.direction, inner, content_bounds);
 
         let overlay = self.content.as_widget_mut().overlay(
             &mut tree.children[0],
@@ -1245,7 +1431,7 @@ where
         );
 
         let icon = if let Interaction::AutoScrolling { origin, .. } = state.interaction {
-            let scrollbars = Scrollbars::new(state, self.direction, bounds, content_bounds);
+            let scrollbars = Scrollbars::new(state, self.direction, outer, inner, content_bounds);
 
             Some(overlay::Element::new(Box::new(AutoScrollIcon {
                 origin,
@@ -1497,7 +1683,8 @@ struct State {
     keyboard_modifiers: keyboard::Modifiers,
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
-    is_scrollbar_visible: bool,
+    is_v_scrollbar_visible: bool,
+    is_h_scrollbar_visible: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1522,7 +1709,8 @@ impl Default for State {
             keyboard_modifiers: keyboard::Modifiers::default(),
             last_notified: None,
             last_scrolled: None,
-            is_scrollbar_visible: true,
+            is_v_scrollbar_visible: true,
+            is_h_scrollbar_visible: true,
         }
     }
 }
@@ -1749,51 +1937,66 @@ impl Scrollbars {
     fn new(
         state: &State,
         direction: Direction,
-        bounds: Rectangle,
+        outer: Rectangle,
+        viewport: Rectangle,
         content_bounds: Rectangle,
     ) -> Self {
-        let translation = state.translation(direction, bounds, content_bounds);
+        let translation = state.translation(direction, viewport, content_bounds);
 
         let show_scrollbar_x = direction
             .horizontal()
-            .filter(|_scrollbar| content_bounds.width > bounds.width);
+            .filter(|_scrollbar| content_bounds.width > viewport.width);
 
         let show_scrollbar_y = direction
             .vertical()
-            .filter(|_scrollbar| content_bounds.height > bounds.height);
+            .filter(|_scrollbar| content_bounds.height > viewport.height);
+
+        let x_reservation =
+            show_scrollbar_x.map_or(0.0, |h| h.width.max(h.scroller_width) + h.margin);
+        let y_reservation =
+            show_scrollbar_y.map_or(0.0, |v| v.width.max(v.scroller_width) + v.margin);
 
         let y_scrollbar = if let Some(vertical) = show_scrollbar_y {
             let Scrollbar {
                 width,
                 margin,
                 scroller_width,
+                placement: v_side,
                 ..
             } = *vertical;
 
-            // Adjust the height of the vertical scrollbar if the horizontal scrollbar
+            // Adjust the size and position of the vertical scrollbar if the horizontal scrollbar
             // is present
-            let x_scrollbar_height =
-                show_scrollbar_x.map_or(0.0, |h| h.width.max(h.scroller_width) + h.margin);
+            let (y_offset, y_shrink) = match show_scrollbar_x.map(|h| h.placement) {
+                Some(Placement::Start) => (x_reservation, x_reservation),
+                Some(Placement::End) => (0.0, x_reservation),
+                None => (0.0, 0.0),
+            };
 
             let total_scrollbar_width = width.max(scroller_width) + 2.0 * margin;
 
+            let rail_x = match v_side {
+                Placement::End => outer.x + outer.width - total_scrollbar_width,
+                Placement::Start => outer.x,
+            };
+
             // Total bounds of the scrollbar + margin + scroller width
             let total_scrollbar_bounds = Rectangle {
-                x: bounds.x + bounds.width - total_scrollbar_width,
-                y: bounds.y,
+                x: rail_x,
+                y: outer.y + y_offset,
                 width: total_scrollbar_width,
-                height: (bounds.height - x_scrollbar_height).max(0.0),
+                height: (outer.height - y_shrink).max(0.0),
             };
 
             // Bounds of just the scrollbar
             let scrollbar_bounds = Rectangle {
-                x: bounds.x + bounds.width - total_scrollbar_width / 2.0 - width / 2.0,
-                y: bounds.y,
+                x: rail_x + total_scrollbar_width / 2.0 - width / 2.0,
+                y: outer.y + y_offset,
                 width,
-                height: (bounds.height - x_scrollbar_height).max(0.0),
+                height: (outer.height - y_shrink).max(0.0),
             };
 
-            let ratio = bounds.height / content_bounds.height;
+            let ratio = viewport.height / content_bounds.height;
 
             let scroller = if ratio >= 1.0 {
                 None
@@ -1801,10 +2004,10 @@ impl Scrollbars {
                 // min height for easier grabbing with super tall content
                 let scroller_height = (scrollbar_bounds.height * ratio).max(2.0);
                 let scroller_offset =
-                    translation.y * ratio * scrollbar_bounds.height / bounds.height;
+                    translation.y * ratio * scrollbar_bounds.height / viewport.height;
 
                 let scroller_bounds = Rectangle {
-                    x: bounds.x + bounds.width - total_scrollbar_width / 2.0 - scroller_width / 2.0,
+                    x: rail_x + total_scrollbar_width / 2.0 - scroller_width / 2.0,
                     y: (scrollbar_bounds.y + scroller_offset).max(0.0),
                     width: scroller_width,
                     height: scroller_height,
@@ -1820,7 +2023,7 @@ impl Scrollbars {
                 bounds: scrollbar_bounds,
                 scroller,
                 alignment: vertical.alignment,
-                disabled: content_bounds.height <= bounds.height,
+                disabled: content_bounds.height <= viewport.height,
             })
         } else {
             None
@@ -1831,46 +2034,49 @@ impl Scrollbars {
                 width,
                 margin,
                 scroller_width,
+                placement: h_side,
                 ..
             } = *horizontal;
 
-            // Need to adjust the width of the horizontal scrollbar if the vertical scrollbar
-            // is present
-            let scrollbar_y_width =
-                y_scrollbar.map_or(0.0, |scrollbar| scrollbar.total_bounds.width);
+            let (x_offset, x_shrink) = match show_scrollbar_y.map(|v| v.placement) {
+                Some(Placement::Start) => (y_reservation, y_reservation),
+                Some(Placement::End) => (0.0, y_reservation),
+                None => (0.0, 0.0),
+            };
 
             let total_scrollbar_height = width.max(scroller_width) + 2.0 * margin;
 
-            // Total bounds of the scrollbar + margin + scroller width
+            let rail_y = match h_side {
+                Placement::End => outer.y + outer.height - total_scrollbar_height,
+                Placement::Start => outer.y,
+            };
+
             let total_scrollbar_bounds = Rectangle {
-                x: bounds.x,
-                y: bounds.y + bounds.height - total_scrollbar_height,
-                width: (bounds.width - scrollbar_y_width).max(0.0),
+                x: outer.x + x_offset,
+                y: rail_y,
+                width: (outer.width - x_shrink).max(0.0),
                 height: total_scrollbar_height,
             };
 
-            // Bounds of just the scrollbar
             let scrollbar_bounds = Rectangle {
-                x: bounds.x,
-                y: bounds.y + bounds.height - total_scrollbar_height / 2.0 - width / 2.0,
-                width: (bounds.width - scrollbar_y_width).max(0.0),
+                x: outer.x + x_offset,
+                y: rail_y + total_scrollbar_height / 2.0 - width / 2.0,
+                width: (outer.width - x_shrink).max(0.0),
                 height: width,
             };
 
-            let ratio = bounds.width / content_bounds.width;
+            let ratio = viewport.width / content_bounds.width;
 
             let scroller = if ratio >= 1.0 {
                 None
             } else {
-                // min width for easier grabbing with extra wide content
                 let scroller_length = (scrollbar_bounds.width * ratio).max(2.0);
-                let scroller_offset = translation.x * ratio * scrollbar_bounds.width / bounds.width;
+                let scroller_offset =
+                    translation.x * ratio * scrollbar_bounds.width / viewport.width;
 
                 let scroller_bounds = Rectangle {
                     x: (scrollbar_bounds.x + scroller_offset).max(0.0),
-                    y: bounds.y + bounds.height
-                        - total_scrollbar_height / 2.0
-                        - scroller_width / 2.0,
+                    y: rail_y + total_scrollbar_height / 2.0 - scroller_width / 2.0,
                     width: scroller_length,
                     height: scroller_width,
                 };
@@ -1885,7 +2091,7 @@ impl Scrollbars {
                 bounds: scrollbar_bounds,
                 scroller,
                 alignment: horizontal.alignment,
-                disabled: content_bounds.width <= bounds.width,
+                disabled: content_bounds.width <= viewport.width,
             })
         } else {
             None
